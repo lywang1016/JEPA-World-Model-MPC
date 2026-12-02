@@ -99,21 +99,11 @@ The JEPA embedding has no predefined physical meaning in its 384 feature channel
 
 The head is shared across all spatial and temporal tokens. It applies `Linear(384, 256) → GELU → Linear(256, 64)` to each token, producing 16 × 4 logits: four grayscale-class logits for each pixel in its 4 × 4 patch. The same head is trained on clean Encoder latents and recursively predicted latents. The appearance objective averages their weighted pixel-class cross-entropy losses; gradients update the head and the corresponding online Encoder/Predictor computation paths.
 
-At evaluation time, the latest temporal slice of a predicted latent is read out as follows:
+At evaluation time, the Appearance Head reads only the newest 64 spatial tokens of each predicted history. Each token yields the four class scores for its 16 pixels. After pixel-wise argmax, a grid cell is marked as dynamically occupied if any pixel in its patch has class 2. The same mask extraction is applied to the actual future image.
 
-```text
-Predicted latent [B, 3, 64, 384]
-    ↓ select newest temporal slice
-[B, 64, 384]
-    ↓ shared Appearance Head (384 → 256 → 64)
-[B, 64, 16, 4] pixel-class logits
-    ↓ argmax over four classes
-[B, 64, 16] predicted pixel classes
-    ↓ mark each cell containing a dynamic-obstacle pixel (class 2)
-[B, 64] dynamic occupancy mask
-    ↓ compare with the mask extracted from the actual future image
-Dynamic occupancy IoU
-```
+![Appearance Head: from predicted JEPA tokens to a visual image, grid-level occupancy masks and IoU](assets/jepa_appearance_readout.svg)
+
+*The example illustrates how a predicted latent becomes a measurable occupancy mask. The 50% IoU in the diagram is illustrative; the experimental IoU below aggregates intersections and unions across held-out histories.*
 
 Thus IoU is measured in the observable grid space, **not directly in the latent space**. The appearance head does not predict object heading or actual displacement, and is not used by the MPC. Those quantities are the responsibility of the later Physical Decoder. No reconstructed image or decoded physical state is fed back into the Predictor.
 
@@ -127,7 +117,17 @@ Before integrating the JEPA into the controller, we evaluate the learned world m
 
 This tests the learned dynamics, rather than the ability of an MPC algorithm to reach a goal. The reference JEPA is trained with a 10-step rollout objective, but we evaluate its predictions for up to 20 steps without retraining.
 
-#### Evaluation protocols
+#### Evaluation metrics
+
+We measure prediction quality in two complementary spaces. In **latent space**, the predicted embedding is compared with the EMA Target Encoder embedding of the real future history using mean squared error (MSE). In **observable space**, the frozen Appearance Head provides visual readouts, from which we calculate:
+
+- **Dynamic occupancy IoU:** total intersection divided by total union of predicted and actual dynamic-obstacle grid masks at a given rollout step.
+- **Joint scene exact match:** the fraction of histories whose robot, static-obstacle and dynamic-obstacle cell masks all match exactly at that step.
+- **Robot-cell accuracy:** the fraction of histories whose robot cell mask matches the actual observation.
+
+These visual metrics do not require the Physical Decoder. Lower latent MSE and higher visual scores indicate better predictions; latent MSE is meaningful primarily within the same learned representation.
+
+#### Evaluation protocols and quantitative comparison
 
 `evaluate_jepa.py` evaluates the frozen world model on held-out maps and recorded action sequences. It implements three complementary protocols:
 
@@ -139,33 +139,9 @@ This tests the learned dynamics, rather than the ability of an MPC algorithm to 
 | Teacher-forced prediction | Re-encode the actual three-frame history at each step, then predict one transition using the recorded action. | One-step predictive quality without propagating previous model errors. |
 | Persistence baseline | Keep the initial observed frame unchanged at every future step; ignore the actions. | A simple non-learning reference for comparison. |
 
-In the main protocol, the predicted latent at step 1 is the input to the Predictor at step 2, and so on. No future observation is supplied to the rollout. The recorded actions are known inputs to the evaluation, not actions selected by an MPC controller. The real future images are used only as evaluation targets. The auxiliary JEPA appearance head reads the newest temporal tokens to recover the predicted visual scene; its outputs are never fed back into the Predictor. The separately trained Physical Decoder is not involved in this experiment.
+All protocols are compared on the same **2,919 held-out histories** that support a full 20-step rollout. The actions come from the recorded dataset, not from an MPC controller. Only teacher-forced prediction receives real future histories as inputs; raw rollout uses real future observations solely as evaluation targets. Persistence holds the initial observed image fixed for visual metrics and the initial EMA embedding fixed for latent MSE.
 
-#### Recorded world-model results
-
-For a fair comparison across prediction steps, the figure below uses the **same 2,919 held-out histories** that support a complete 20-step rollout. Only the raw autoregressive curves are shown, since these are the central measure of long-horizon predictive quality.
-
-![Raw autoregressive JEPA dynamic occupancy IoU and joint scene exact match through H20](assets/jepa_results.png)
-
-The two metrics capture different aspects of prediction quality:
-
-- **Dynamic occupancy IoU:** the intersection of predicted and actual dynamic-obstacle cell masks divided by their union, aggregated over the evaluation samples. A value of 100% means all dynamic occupied cells agree.
-- **Joint scene exact match:** the percentage of samples for which the robot cell, static occupancy mask, and dynamic occupancy mask are all exactly correct at that particular prediction step. A single wrong cell is sufficient to make a sample fail this metric.
-
-The y-axis is zoomed to 99–100% to make small changes visible. At the final prediction step, H20, the measured results are:
-
-| Metric | Raw autoregressive H20 |
-| --- | ---: |
-| Dynamic occupancy IoU | **99.63%** |
-| Joint scene exact match | **99.59%** |
-| Robot-cell accuracy | **100.00%** |
-| Entire 20-step prefix jointly correct | **99.01%** |
-
-The prefix metric is stricter than endpoint accuracy: it requires the joint scene to be correct at every step from H1 through H20. The results show that the learned latent dynamics remain highly accurate over 20 recursive transitions, even though the training horizon was 10.
-
-#### Quantitative comparison of all three protocols
-
-The following table reports selected horizons from the same 2,919 matched test histories. In addition to the visual readout metrics, it includes latent mean squared error (MSE) against the EMA Target Encoder embedding of the real future history. For persistence, the latent MSE uses the initial EMA embedding held fixed, while visual metrics use the initial observed image held fixed. Lower MSE is better; higher visual scores are better.
+The following table reports the measured results for all three protocols at H1, H10 and H20.
 
 | Horizon | Protocol | Dynamic occupancy IoU | Joint scene exact match | Robot-cell accuracy | Latent MSE |
 | ---: | --- | ---: | ---: | ---: | ---: |
@@ -179,9 +155,19 @@ The following table reports selected horizons from the same 2,919 matched test h
 | 20 | Teacher-forced | 99.92% | 99.83% | 100.00% | 0.001574 |
 | 20 | Persistence | 29.35% | 2.06% | 5.69% | 0.042062 |
 
-At H1, raw autoregressive and teacher-forced prediction are identical because both start from the same real history. At H20, the raw rollout's latent MSE is higher than the teacher-forced result, indicating accumulated prediction error, but dynamic occupancy IoU and joint scene exact match remain above 99%. Persistence performs substantially worse, showing that copying the current observation is not sufficient to predict this environment. Teacher-forced and persistence are empirical reference protocols, not mathematical upper or lower bounds.
+At H1, raw and teacher-forced predictions are identical because both start from the same real history. At H20, raw latent MSE is higher than teacher-forced MSE, revealing some accumulation of error in the representation. However, both retain visual scores above 99%. Persistence performs substantially worse, showing that copying the initial observation cannot explain the learned model's forecasting accuracy. The two reference protocols are empirical comparisons, not mathematical upper or lower bounds.
 
-The complete per-horizon results for all three protocols are available in [the evaluation CSV](assets/jepa_results.csv). The script also supports motion and action counterfactual tests.
+The full per-horizon measurements are available in [the evaluation CSV](assets/jepa_results.csv). The script also supports motion and action counterfactual tests.
+
+#### Main result: long-horizon raw autoregressive prediction
+
+For downstream planning, the most relevant protocol is raw autoregressive rollout: each predicted latent is passed directly to the next Predictor call, without re-encoding real future observations or using decoded outputs as feedback. The figure below isolates this protocol to show how accuracy evolves over all 20 steps on the same matched test cohort.
+
+![Raw autoregressive JEPA dynamic occupancy IoU and joint scene exact match through H20](assets/jepa_results.png)
+
+*The vertical axes are zoomed to 99–100% to reveal small changes in accuracy.*
+
+At H20 the model achieves **99.63% dynamic occupancy IoU**, **99.59% joint scene exact match**, and **100.00% robot-cell accuracy**. Moreover, **99.01% of the histories have a correct joint scene at every step from H1 through H20**, not merely at the final step. This stricter prefix metric provides evidence of stable recursive prediction on the held-out environments, despite a training horizon of only 10 transitions.
 
 #### Why this matters for navigation
 
