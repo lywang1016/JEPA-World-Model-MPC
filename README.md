@@ -2,13 +2,11 @@
 
 A reproducible implementation of action-conditioned JEPA world modeling and model predictive control for navigation in an 8 × 8 grid world with static and moving obstacles.
 
-The world model receives three grayscale observations and predicts future structured latent tokens. A separately trained, frozen physical decoder recovers occupancy and motion information. The planner combines a reverse-BFS static distance field with a shared future occupancy graph, exact layered dynamic programming, and selected-trajectory verification. It executes one action and replans. Reference search and retries are bounded; there is no exhaustive-search fallback or automatic horizon reduction.
-
-The shared forecast assumes autonomous obstacle dynamics. Exact graph search is optimal for the given forecast and finite-horizon objective, not necessarily for the real full-horizon problem. Prediction errors or insufficient horizon can cause failures.
+The project is organized into four technical components followed by a complete reproduction guide: the dynamic environment, the JEPA world model, the Physical Decoder, and the model predictive controller (MPC). The world model and Decoder are trained separately; the controller combines their outputs with classical planning. All data and model weights can be generated locally from the source code.
 
 ## Environment and navigation task
 
-The experiments use a discrete, fully observable 2D grid world designed to study whether a learned world model can support safe, goal-directed navigation in the presence of moving obstacles. The environment is deliberately simple in its geometry and physics, but can produce challenging situations involving narrow passages, detours, temporary blockages, and precisely timed movements.
+The experiments use a discrete 2D grid world with full-workspace visual observations designed to study whether a learned world model can support safe, goal-directed navigation in the presence of moving obstacles. The environment is deliberately simple in its geometry and physics, but can produce challenging situations involving narrow passages, detours, temporary blockages, and precisely timed movements.
 
 ### Environment specification
 
@@ -36,11 +34,9 @@ At each discrete time step, the robot and all dynamic obstacles advance simultan
 
 A collision terminates the task as a failure. Reaching the goal without a collision terminates it as a success; collision takes precedence if both occur on the same step. An episode also ends when its step limit is reached. Generated navigation tasks are checked for reachability using an offline time-expanded graph, and exploration actions are sampled randomly rather than from an optimal policy.
 
-### Why a world model is useful here
+### Motivation
 
-A static map alone cannot determine when a moving obstacle will block or clear a passage. The JEPA model learns action-conditioned latent transitions from visual histories and recorded actions, without physical-state labels or optimal-action supervision. A separately trained physical decoder recovers the robot position, obstacle occupancy, and motion information from the latent representation. Online MPC uses these decoded quantities, known robot kinematics, and the externally specified goal; it does not query the simulator's true future states.
-
-Longer prediction horizons can reveal detours and safe passage opportunities that a short-horizon controller misses. In particular, repeatedly waiting near a periodically blocked passage can be locally optimal under a short-horizon objective, even when a globally feasible alternative route exists.
+A static map alone cannot tell a robot when a moving obstacle will block or clear a passage. This environment provides a controlled setting for learning temporal dynamics from visual histories and testing whether the resulting predictions can support navigation. The visual input covers the entire workspace, but obstacle heading and actual displacement are not explicitly rendered and must be inferred from the history.
 
 ### Interactive demonstration
 
@@ -50,9 +46,148 @@ The interactive simulator provides a visual overview of the environment and the 
 
 *The interface displays the live environment and selected trajectory, the static BFS cost field, candidate action costs, and the predicted future occupancy and obstacle motion. The controller executes one action before replanning (E1).*
 
-### Effect of the prediction horizon
+## JEPA world model
 
-The following recordings compare two prediction horizons in the same challenging dynamic environment (Task 367), using the same trained JEPA world model, physical decoder, planning objective, and one-step execution horizon. Only the prediction horizon is changed.
+### What is learned?
+
+JEPA stands for **Joint-Embedding Predictive Architecture**. Instead of predicting future images directly, a JEPA learns an embedding of the observed world and predicts how that embedding will evolve. In this project the transition model is conditioned on the robot's action, so it can answer a useful question for planning: given the current visual history and a candidate action, what is the next latent state likely to be?
+
+This is a small, action-conditioned JEPA implementation designed for an autonomous dynamic grid world, not a reproduction of a particular large-scale JEPA model. It retains spatial and temporal tokens rather than compressing the entire scene into a single vector. The learned representation must preserve both the robot's controllable motion and the obstacles' autonomous motion. The goal, physical state labels, simulator dynamics, and optimal navigation actions are not inputs or training targets of the world model.
+
+### Encoder and Predictor: inputs and outputs
+
+![JEPA Encoder and action-conditioned Predictor architecture](assets/jepa_architecture.svg)
+
+Let `X_t` denote the three most recent observations, and `Z_t` their structured latent representation. The batch dimension is denoted by `B`. All shapes below refer to the reference model.
+
+| Module | Input | Output |
+| --- | --- | --- |
+| Online Encoder | Three grayscale frames `[B, 3, 1, 32, 32]` | Latent history `[B, 3, 64, 384]` |
+| Predictor | Latent `[B, 3, 64, 384]` and discrete action IDs `[B]` | Predicted next latent `[B, 3, 64, 384]` |
+
+**Encoder.** A convolutional patch embedding maps each non-overlapping 4 × 4 image patch to a 384-dimensional token. Each of the three frames contributes 64 tokens, aligned with the 8 × 8 grid. Learned spatial and temporal positional embeddings are added before joint self-attention across all 192 tokens. Eight Transformer blocks with six attention heads produce the structured embedding; there is no CLS token or global pooling. Retaining the token layout gives the downstream decoder access to local geometry and temporal information.
+
+**Predictor.** The action ID is mapped to a learned 384-dimensional embedding. Each of the eight Transformer blocks receives both an additional action token (193 tokens during attention) and an additive action projection. A residual update and normalization produce the predicted next three-frame latent state with exactly the same shape as the input. The same Predictor can therefore be applied recursively:
+
+$$
+Z_t = E_\theta(X_t), \qquad \widehat Z_{t+1}=P_\phi(Z_t,a_t)
+$$
+
+$$
+\widehat Z_{t+k+1}=P_\phi(\widehat Z_{t+k},a_{t+k}).
+$$
+
+The output represents the next **history window**, not just a single frame. During a raw rollout, predicted latents are passed directly into the Predictor. No rendered image, newly observed future frame, or decoded physical state is fed back into that rollout.
+
+### Multi-step self-supervised training
+
+![JEPA training with online encoder, EMA target encoder, and recursive latent prediction](assets/jepa_training.svg)
+
+The reference training horizon is **10 transitions**. Each complete training sample contains 13 consecutive observations (three initial frames plus ten future frames) and ten recorded actions. A shorter valid sequence is masked after its terminal transition; padded future steps do not contribute to the prediction loss.
+
+1. The online Encoder encodes the initial three-frame history. The Predictor recursively predicts the following latent histories using the recorded actions.
+2. A separate target Encoder encodes the corresponding *actual* sliding windows of future observations. Its weights are an exponential moving average (EMA) of the online Encoder, updated after each optimizer step with momentum 0.99. Gradients do not flow through the target branch.
+3. The predicted and target latents are compared at each valid rollout step. The online Encoder, Predictor, and auxiliary appearance head are optimized jointly; the target Encoder is updated only by EMA.
+
+The central objective is a weighted token-wise mean squared error between predicted and target embeddings. Motion-relevant patches are emphasized because static background otherwise dominates the image. The default weights are 10 for patches containing a dynamic obstacle in either adjacent history, 2 for other changed patches, and 1 otherwise. The newest frame receives an additional factor of 4.
+
+The total loss also contains three anti-collapse regularizers (variance, covariance, and separation) and a local visual appearance objective. The appearance head predicts the four grayscale classes for the 16 pixels of each patch from both clean and predicted tokens. Its labels are derived directly from the recorded images, not simulator state annotations. This auxiliary visual objective anchors the embeddings to meaningful scene content; latent prediction remains the primary transition mechanism.
+
+The resulting model learns from visual histories and actions alone. The appearance head is used for training and JEPA evaluation, not for MPC or latent correction. Checkpoint selection (`best_motion.pt`) uses the mean validation dynamic-occupancy IoU of the appearance predictions at H1, H5, and H10.
+
+### Evaluating the learned world model independently
+
+`evaluate_jepa.py` measures prediction quality on unseen maps using the actual held-out action sequences. It compares raw autoregressive rollout, teacher-forced prediction (re-encoding the real history at each step), and a persistence baseline. It also tests motion and action counterfactuals. Relevant metrics include robot-position accuracy, dynamic-occupancy intersection over union (IoU), joint scene accuracy, and latent prediction error.
+
+The reference JEPA training uses H=10; the evaluation script can test longer raw rollouts such as H=20. **World-model forecast quality is a separate question from MPC task success.** The controller may choose a different planning horizon without retraining the neural networks.
+
+### Recorded world-model results
+
+![JEPA held-out rollout results](assets/jepa_results.png)
+
+The figure uses the same 2,919 held-out histories that support a full 20-step rollout at every horizon. Predictions are decoded by the JEPA appearance head, not the Physical Decoder or MPC. At H20, raw autoregressive rollout achieves **99.63% dynamic occupancy IoU**, **99.59% joint scene exact match**, and **100.00% robot-cell accuracy**. The entire 20-step prefix is jointly correct in 99.01% of these histories. These are measured reference-run results (training horizon 10), not a guarantee for arbitrary scenes or action sequences. [Metric data](assets/jepa_results.csv).
+
+## Physical Decoder
+
+### From latent tokens to physical state
+
+The latent state is useful for learning dynamics but does not directly expose the quantities a classical collision checker and graph planner require. A separately trained **Physical Decoder** reads the structured JEPA embedding and converts it into interpretable grid-level quantities. It is not the visual appearance head used during JEPA training, and it does not reconstruct images as part of planning.
+
+![Physical Decoder architecture and supervised training](assets/physical_decoder.svg)
+
+The input is the same `[B, 3, 64, 384]` representation produced by the Encoder or Predictor. The Decoder concatenates the three temporal tokens for each spatial cell, giving a 1,152-dimensional per-cell feature. An MLP projects this to 512 dimensions. Six spatial Transformer blocks with eight attention heads process the 64 spatial tokens. Each cell's local fused feature is concatenated with its contextual feature to produce a 1,024-dimensional representation. Independent heads predict the following outputs:
+
+| Head | Raw output shape | Decoded meaning |
+| --- | --- | --- |
+| Robot | `[B, 64]` | One robot cell, selected by a 64-way argmax |
+| Static occupancy | `[B, 64]` | Binary 8 × 8 static obstacle mask |
+| Dynamic occupancy | `[B, 64]` | Binary 8 × 8 moving-obstacle mask |
+| Direction | `[B, 64, 4]` | Cardinal heading of each occupied dynamic cell |
+| Motion | `[B, 64, 5]` | Actual previous-to-current displacement of each occupied dynamic cell: four directions or stationary |
+| Object count | `[B, 2]` | One or two dynamic objects, using pooled global features |
+
+The occupancy logits are thresholded at zero (equivalent to sigmoid probability 0.5). Direction and motion classes are masked by predicted dynamic occupancy. **Heading and motion are different:** a blocked object may retain a heading while remaining stationary. Actual displacement, rather than heading alone, is required for detecting edge-swap collisions. The planner uses the robot cell, static and dynamic masks, and actual motion; heading and count are additional diagnostic outputs.
+
+### Supervised training with a frozen JEPA
+
+After JEPA training, the selected world-model checkpoint is frozen. The Physical Decoder is trained only on clean latents obtained by encoding real observation histories. The corresponding simulator annotations provide supervision: robot location, static map, dynamic mask, heading, actual displacement into the current cell, and object count. These labels are used **only in this second training stage**, not in JEPA training.
+
+The loss sums categorical cross-entropy for the robot and object count, balanced binary cross-entropy for static occupancy, weighted binary cross-entropy for dynamic occupancy, and occupied-cell cross-entropy for heading and motion. Only Decoder parameters receive gradient updates.
+
+At validation and test time, the same Decoder is applied to both clean latents and raw predicted latents (H1, H3, H5, H10, and H20 in the final evaluation). This tests whether the learned world-model states remain physically interpretable after recursive prediction. The Decoder neither corrects nor projects latents back onto a learned manifold: its output is read-only, and the Predictor always consumes its own raw latent output during rollout.
+
+### Recorded decoder results
+
+![Physical decoder held-out results](assets/decoder_results.png)
+
+| Metric | H0: clean histories | H20: raw predicted latents |
+| --- | ---: | ---: |
+| Robot-cell accuracy | 100.00% | 100.00% |
+| Dynamic occupancy IoU | 100.00% | 99.58% |
+| Geometry exact | 100.00% | 99.54% |
+| Actual motion accuracy | 99.98% | 99.96% |
+| Heading accuracy | 98.12% | 98.39% |
+| Joint exact | 97.08% | 97.05% |
+
+The H0 and H20 cohorts contain 17,779 and 1,084 samples, respectively. This is a comparison across available cohorts, not a matched-endpoint comparison. High geometry and actual-motion accuracy persists at H20 despite training only on clean latents. The heading and joint-state metrics are lower; heading may be ambiguous when an obstacle is stationary. [Metric data](assets/decoder_results.csv).
+
+## Model predictive control (MPC)
+
+### Architecture and objective
+
+The final controller combines learned visual dynamics with classical planning. Both the JEPA and Physical Decoder are frozen during online navigation. No learned value or cost network is required.
+
+![Shared space-time JEPA MPC architecture](assets/mpc_architecture.svg)
+
+At every control cycle, the planner:
+
+1. Encodes the most recent three real observations and decodes the current robot cell, static map, and dynamic occupancy. It computes a reverse breadth-first search (BFS) distance field from the supplied goal on the decoded static map.
+2. Starting from the current Encoder latent, searches for any predicted-safe H-step reference action sequence using bounded depth-first search. For each expanded prefix, the same JEPA Predictor generates the five candidate next latents, and the frozen Physical Decoder reads each candidate's robot position, dynamic occupancy and actual motion. The next Predictor call consumes the selected **raw predicted latent**, never the decoded state. Unsafe or kinematically inconsistent branches are rejected; backtracking reuses predicted prefixes. The reference is not required to be task-optimal.
+3. Uses the reference rollout to construct a **shared space-time forecast** of dynamic occupancy and actual motion. In this environment obstacle dynamics are autonomous, so their true evolution is independent of the robot's chosen actions. Learned predictions may still differ between action sequences; the verification step below checks this assumption for the selected path.
+4. Solves the finite-horizon planning problem by exact layered dynamic programming over robot cells and time, retaining first-action groups for the diagnostic costs. Known robot kinematics are applied on the decoded static map; vertex and edge collisions are rejected using the shared forecast. No additional neural inference is needed for the graph search itself.
+5. Verifies the selected path with a raw JEPA rollout (or reuses the already validated reference prefix if identical). Decoded robot positions, collision status, dynamic occupancy, and occupied-cell motion must agree with the shared forecast. If verification fails, the planner tries a different reference under a shared budget, without reducing H. When the budget is exhausted, no action is executed; there is no exhaustive-search fallback or unverified WAIT command.
+6. Executes only the first accepted action and obtains a new observation. It then repeats the entire planning process (execution horizon E=1).
+
+The finite-horizon objective is the sum of action costs plus a terminal static-distance estimate:
+
+$$
+J(a_{t:t+K-1})=\sum_{k=0}^{K-1} c(a_{t+k})+D_{\mathrm{static}}(p_{t+K},g),
+\qquad K\le H.
+$$
+
+Here `c` is 1 for a movement command (even if blocked) and 0.5 for waiting. `D_static` is the reverse-BFS distance to the goal in movement units, ignoring dynamic obstacles; it is infinite for unreachable cells. A trajectory may end before H only on safe goal arrival, with zero terminal distance. Otherwise K=H. The graph search is exact **for the decoded static map, shared forecast, and finite-horizon objective**; it does not guarantee globally optimal or collision-free execution in the actual environment.
+
+Reference search and verification are bounded per decision by default to 128 reference parent expansions and 5 complete reference attempts. The user may choose any positive prediction horizon compatible with the search budget. A longer horizon requires more model inference and may accumulate prediction error; it is not universally better.
+
+### Recorded closed-loop reference benchmark
+
+![Shared-graph MPC benchmark results](assets/mpc_results.png)
+
+The archived 485-task benchmark below was measured with the earlier shared-graph implementation (V2), which permitted a short-horizon exhaustive fallback. It is **not** a full benchmark of the final no-fallback controller published here. The same frozen world model and physical decoder were used. At H5, 482/485 tasks succeeded (99.38%), with zero collisions and three timeouts; weighted efficiency on successful episodes was 99.84%, and the mean amortized decision time was 14.84 ms (37.41 Predictor samples per decision). Fallback was used for 0.38% of decisions. The H5/H15 recordings below demonstrate the final controller qualitatively; a complete quantitative evaluation of that controller is not included in the available results. [Metric data](assets/mpc_results.csv).
+
+### Effect of the MPC prediction horizon
+
+The following recordings compare two prediction horizons in the same challenging dynamic environment (Task 367), using the same trained JEPA world model, physical decoder, planning objective, and one-step execution horizon. Only the MPC prediction horizon is changed; the JEPA model was not retrained.
 
 #### Short horizon (H = 5): repeated waiting
 
@@ -66,9 +201,11 @@ The following recordings compare two prediction horizons in the same challenging
 
 *With a fifteen-step prediction horizon, the controller identifies an alternative route and successfully reaches the goal without retraining the model or changing the planning objective.*
 
-This example illustrates how longer learned world-model forecasts can improve closed-loop navigation. It is a qualitative comparison in a selected challenging scene, not a guarantee that increasing the horizon always improves performance.
+This example illustrates the benefit of using a longer lookahead in MPC when the learned forecast is sufficiently accurate. It is not a direct measurement of JEPA prediction accuracy; that is evaluated separately in `evaluate_jepa.py`. It is a qualitative comparison in a selected challenging scene, not a guarantee that increasing the horizon always improves performance.
 
-## Installation
+## Installation and reproduction
+
+### Installation
 
 ```bash
 python3 -m venv .venv
@@ -78,11 +215,11 @@ python -m pip install -r requirements.txt
 python -m unittest discover -s tests -v
 ```
 
-## Reproduce from scratch
+### Reproduce from scratch
 
 This is a source-only repository. Datasets, model checkpoints, and training caches are generated locally and are not distributed. No external dataset, pretrained checkpoint, or symbolic link to another project is required. Run the commands from the repository root in the activated environment.
 
-### 1. Generate the dataset
+#### 1. Generate the dataset
 
 ```bash
 python generate_dataset.py \
@@ -93,7 +230,7 @@ python generate_dataset.py \
 
 This creates `data/train.npz`, `data/val.npz`, and `data/test.npz` with 131,072, 2,048, and 4,096 episodes, respectively. Static maps are distinct across splits. Dataset generation includes physics and transition validation. The reference-scale dataset requires several GiB of RAM even though the compressed files are smaller. Reduce map counts for a smaller experiment.
 
-### 2. Train the JEPA world model
+#### 2. Train the JEPA world model
 
 The reference training configuration targets a 24 GB CUDA GPU (RTX 3090 Ti), with BF16 mixed precision when supported.
 
@@ -111,7 +248,7 @@ Gradient checkpointing is enabled by default in the training script. The referen
 
 For a lower-memory GPU, omit `--no-gradient-checkpointing` to enable activation recomputation and try `--batch-size 16 --accumulation 8 --target-batch-size 32` instead. These settings preserve an effective optimizer batch of 128 without reducing model capacity, but may train more slowly and need not reproduce identical training dynamics. Reduce the batch size further if required; memory requirements depend on the hardware and software environment.
 
-### 3. Train the physical decoder
+#### 3. Train the physical decoder
 
 ```bash
 python train_decoder.py \
@@ -123,7 +260,7 @@ The JEPA checkpoint is frozen. The decoder is trained on clean encoded histories
 
 The decoder records the SHA-256 of the exact JEPA checkpoint used during training. Do not overwrite or re-save that world-model file after training its decoder. When training another world model, train a matching decoder in a different output directory. No cost network needs to be trained.
 
-### 4. Interactive demo
+#### 4. Interactive demo
 
 ```bash
 python demo.py --device cuda --horizon 5 \
@@ -133,7 +270,7 @@ python demo.py --device cuda --horizon 5 \
 
 The example starts with a five-step prediction horizon (H5); use `--horizon 15` or `--horizon 20` to explore longer forecasts. The two model paths can be changed to select any matching locally trained checkpoint pair. The scene editor needs no offline dataset. `SPACE` toggles execution; `N` steps once; `+`/`-` change the prediction horizon; `[`/`]` page through the forecast. CPU inference is also supported (`--device cpu`); add `--headless --seed 42` for a non-GUI run. Use `--help` on each CLI for options.
 
-### 5. Evaluate the trained system
+#### 5. Evaluate the trained system
 
 ```bash
 python evaluate_jepa.py --device cuda --data-dir data \
@@ -146,7 +283,7 @@ python evaluate_mpc.py --device cuda --data-dir data \
 
 The benchmark generator uses the simulator solely for offline task selection and optimal-cost evaluation; online planning receives only observations and a goal. Results are written to `runs/`. Regenerate the task CSV whenever the dataset changes. A fixed seed supports reproducibility, but identical outcomes across hardware/software versions are not guaranteed. Strict replication of a historical run additionally requires its exact configurations and benchmark selection.
 
-## Small CPU pipeline check
+### Small CPU pipeline check
 
 The following separate, intentionally tiny experiment checks the data/training/inference interfaces without requiring a GPU. Its models are not expected to learn useful navigation; use the reference-scale recipe for performance experiments.
 
@@ -167,7 +304,7 @@ python demo.py --device cpu --headless --seed 42 --horizon 5 \
     --output-dir runs/smoke/demo
 ```
 
-## Source files
+### Source files
 
 | File | Purpose |
 | --- | --- |
