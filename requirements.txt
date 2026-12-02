@@ -1,0 +1,6 @@
+# Install the PyTorch build appropriate for your CPU/CUDA platform.
+torch>=2.1
+numpy>=1.24
+matplotlib>=3.7
+Pillow>=9.5
+pygame>=2.5
