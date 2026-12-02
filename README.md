@@ -97,15 +97,53 @@ The resulting model learns from visual histories and actions alone. The appearan
 
 ### Evaluating the learned world model independently
 
-`evaluate_jepa.py` measures prediction quality on unseen maps using the actual held-out action sequences. It compares raw autoregressive rollout, teacher-forced prediction (re-encoding the real history at each step), and a persistence baseline. It also tests motion and action counterfactuals. Relevant metrics include robot-position accuracy, dynamic-occupancy intersection over union (IoU), joint scene accuracy, and latent prediction error.
+Before integrating the JEPA into the controller, we evaluate the learned world model on its own. The central question is:
 
-The reference JEPA training uses H=10; the evaluation script can test longer raw rollouts such as H=20. **World-model forecast quality is a separate question from MPC task success.** The controller may choose a different planning horizon without retraining the neural networks.
+> **Starting with a real visual history, how accurately can the JEPA predict the future when it repeatedly consumes its own predicted latent states?**
 
-### Recorded world-model results
+This tests the learned dynamics, rather than the ability of an MPC algorithm to reach a goal. The reference JEPA is trained with a 10-step rollout objective, but we evaluate its predictions for up to 20 steps without retraining.
 
-![JEPA held-out rollout results](assets/jepa_results.png)
+#### Evaluation protocols
 
-The figure uses the same 2,919 held-out histories that support a full 20-step rollout at every horizon. Predictions are decoded by the JEPA appearance head, not the Physical Decoder or MPC. At H20, raw autoregressive rollout achieves **99.63% dynamic occupancy IoU**, **99.59% joint scene exact match**, and **100.00% robot-cell accuracy**. The entire 20-step prefix is jointly correct in 99.01% of these histories. These are measured reference-run results (training horizon 10), not a guarantee for arbitrary scenes or action sequences. [Metric data](assets/jepa_results.csv).
+`evaluate_jepa.py` evaluates the frozen world model on held-out maps and recorded action sequences. It implements three complementary protocols:
+
+![Comparison of raw autoregressive, teacher-forced and persistence evaluation protocols](assets/jepa_eval_protocol.png)
+
+| Protocol | Information supplied at each step | What it measures |
+| --- | --- | --- |
+| **Raw autoregressive rollout (main result)** | Encode the initial three real frames once, then feed the previous predicted latent and the next recorded action into the Predictor. | Long-horizon forecasting under accumulated prediction error. |
+| Teacher-forced prediction | Re-encode the actual three-frame history at each step, then predict one transition using the recorded action. | One-step predictive quality without propagating previous model errors. |
+| Persistence baseline | Keep the initial observed frame unchanged at every future step; ignore the actions. | A simple non-learning reference for comparison. |
+
+In the main protocol, the predicted latent at step 1 is the input to the Predictor at step 2, and so on. No future observation is supplied to the rollout. The recorded actions are known inputs to the evaluation, not actions selected by an MPC controller. The real future images are used only as evaluation targets. The auxiliary JEPA appearance head reads the newest temporal tokens to recover the predicted visual scene; its outputs are never fed back into the Predictor. The separately trained Physical Decoder is not involved in this experiment.
+
+#### Recorded world-model results
+
+For a fair comparison across prediction steps, the figure below uses the **same 2,919 held-out histories** that support a complete 20-step rollout. Only the raw autoregressive curves are shown, since these are the central measure of long-horizon predictive quality.
+
+![Raw autoregressive JEPA dynamic occupancy IoU and joint scene exact match through H20](assets/jepa_results.png)
+
+The two metrics capture different aspects of prediction quality:
+
+- **Dynamic occupancy IoU:** the intersection of predicted and actual dynamic-obstacle cell masks divided by their union, aggregated over the evaluation samples. A value of 100% means all dynamic occupied cells agree.
+- **Joint scene exact match:** the percentage of samples for which the robot cell, static occupancy mask, and dynamic occupancy mask are all exactly correct at that particular prediction step. A single wrong cell is sufficient to make a sample fail this metric.
+
+The y-axis is zoomed to 99–100% to make small changes visible. At the final prediction step, H20, the measured results are:
+
+| Metric | Raw autoregressive H20 |
+| --- | ---: |
+| Dynamic occupancy IoU | **99.63%** |
+| Joint scene exact match | **99.59%** |
+| Robot-cell accuracy | **100.00%** |
+| Entire 20-step prefix jointly correct | **99.01%** |
+
+The prefix metric is stricter than endpoint accuracy: it requires the joint scene to be correct at every step from H1 through H20. The results show that the learned latent dynamics remain highly accurate over 20 recursive transitions, even though the training horizon was 10. The original metrics for all three protocols are available in [the evaluation CSV](assets/jepa_results.csv). The script also supports motion and action counterfactual tests.
+
+#### Why this matters for navigation
+
+A planner that searches into the future relies on the accuracy of the world model's forecasts. These results provide empirical evidence that the JEPA representation can support long-horizon forecasting in this held-out grid-world distribution. The next stage trains a Physical Decoder to extract the occupancy and motion quantities needed for collision-aware planning, without changing the latent dynamics.
+
+**JEPA prediction quality and MPC task success remain separate measurements.** High forecast accuracy is not a guarantee of collision-free navigation or performance in arbitrary unseen scenes. The MPC horizon can be changed independently of the JEPA training horizon; closed-loop navigation is evaluated separately in the MPC section below.
 
 ## Physical Decoder
 
