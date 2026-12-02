@@ -4,6 +4,35 @@ A reproducible implementation of action-conditioned JEPA world modeling and mode
 
 The project is organized into four technical components followed by a complete reproduction guide: the dynamic environment, the JEPA world model, the Physical Decoder, and the model predictive controller (MPC). The world model and Decoder are trained separately; the controller combines their outputs with classical planning. All data and model weights can be generated locally from the source code.
 
+## Table of Contents
+
+- [Environment](#environment)
+- [JEPA World Model](#jepa-world-model)
+  - [What is learned?](#what-is-learned)
+  - [Encoder and Predictor: inputs and outputs](#encoder-and-predictor-inputs-and-outputs)
+  - [Multi-step self-supervised training](#multi-step-self-supervised-training)
+  - [Auxiliary Appearance Head](#auxiliary-appearance-head)
+  - [Evaluating the learned world model independently](#evaluating-the-learned-world-model-independently)
+- [Physical Decoder](#physical-decoder)
+  - [Decoder inputs and outputs](#decoder-inputs-and-outputs)
+  - [Decoder training](#decoder-training)
+  - [Decoder evaluation](#decoder-evaluation)
+- [Model Predictive Control (MPC)](#model-predictive-control-mpc)
+  - [Hybrid planning idea](#hybrid-planning-idea)
+  - [Planning horizon comparison](#planning-horizon-comparison)
+  - [Closed-loop evaluation](#closed-loop-evaluation)
+- [Reproduction Guide](#reproduction-guide)
+  - [Installation](#installation)
+  - [Data generation](#data-generation)
+  - [Train the JEPA world model](#train-the-jepa-world-model)
+  - [Train the Physical Decoder](#train-the-physical-decoder)
+  - [Evaluate the world model](#evaluate-the-world-model)
+  - [Evaluate the decoder](#evaluate-the-decoder)
+  - [Run MPC evaluation](#run-mpc-evaluation)
+  - [Interactive demo](#interactive-demo)
+- [Repository Structure](#repository-structure)
+- [Notes](#notes)
+
 ## Environment and navigation task
 
 The experiments use a discrete 2D grid world with full-workspace visual observations designed to study whether a learned world model can support safe, goal-directed navigation in the presence of moving obstacles. The environment is deliberately simple in its geometry and physics, but can produce challenging situations involving narrow passages, detours, temporary blockages, and precisely timed movements.
