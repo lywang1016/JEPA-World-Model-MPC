@@ -93,7 +93,31 @@ The central objective is a weighted token-wise mean squared error between predic
 
 The total loss also contains three anti-collapse regularizers (variance, covariance, and separation) and a local visual appearance objective. The appearance head predicts the four grayscale classes for the 16 pixels of each patch from both clean and predicted tokens. Its labels are derived directly from the recorded images, not simulator state annotations. This auxiliary visual objective anchors the embeddings to meaningful scene content; latent prediction remains the primary transition mechanism.
 
-The resulting model learns from visual histories and actions alone. The appearance head is used for training and JEPA evaluation, not for MPC or latent correction. Checkpoint selection (`best_motion.pt`) uses the mean validation dynamic-occupancy IoU of the appearance predictions at H1, H5, and H10.
+#### Auxiliary appearance head: how the latent becomes visually measurable
+
+The JEPA embedding has no predefined physical meaning in its 384 feature channels. We therefore train a lightweight **Appearance Head** jointly with the Encoder and Predictor, using only the original grayscale images as reconstruction targets. This is a visual readout, not the separately trained Physical Decoder introduced in the next section.
+
+The head is shared across all spatial and temporal tokens. It applies `Linear(384, 256) → GELU → Linear(256, 64)` to each token, producing 16 × 4 logits: four grayscale-class logits for each pixel in its 4 × 4 patch. The same head is trained on clean Encoder latents and recursively predicted latents. The appearance objective averages their weighted pixel-class cross-entropy losses; gradients update the head and the corresponding online Encoder/Predictor computation paths.
+
+At evaluation time, the latest temporal slice of a predicted latent is read out as follows:
+
+```text
+Predicted latent [B, 3, 64, 384]
+    ↓ select newest temporal slice
+[B, 64, 384]
+    ↓ shared Appearance Head (384 → 256 → 64)
+[B, 64, 16, 4] pixel-class logits
+    ↓ argmax over four classes
+[B, 64, 16] predicted pixel classes
+    ↓ mark each cell containing a dynamic-obstacle pixel (class 2)
+[B, 64] dynamic occupancy mask
+    ↓ compare with the mask extracted from the actual future image
+Dynamic occupancy IoU
+```
+
+Thus IoU is measured in the observable grid space, **not directly in the latent space**. The appearance head does not predict object heading or actual displacement, and is not used by the MPC. Those quantities are the responsibility of the later Physical Decoder. No reconstructed image or decoded physical state is fed back into the Predictor.
+
+The resulting model learns from visual histories and actions alone, using a latent prediction objective plus an auxiliary visual reconstruction objective. Checkpoint selection (`best_motion.pt`) uses the mean validation dynamic-occupancy IoU of the appearance predictions at H1, H5, and H10.
 
 ### Evaluating the learned world model independently
 
@@ -137,7 +161,27 @@ The y-axis is zoomed to 99–100% to make small changes visible. At the final pr
 | Robot-cell accuracy | **100.00%** |
 | Entire 20-step prefix jointly correct | **99.01%** |
 
-The prefix metric is stricter than endpoint accuracy: it requires the joint scene to be correct at every step from H1 through H20. The results show that the learned latent dynamics remain highly accurate over 20 recursive transitions, even though the training horizon was 10. The original metrics for all three protocols are available in [the evaluation CSV](assets/jepa_results.csv). The script also supports motion and action counterfactual tests.
+The prefix metric is stricter than endpoint accuracy: it requires the joint scene to be correct at every step from H1 through H20. The results show that the learned latent dynamics remain highly accurate over 20 recursive transitions, even though the training horizon was 10.
+
+#### Quantitative comparison of all three protocols
+
+The following table reports selected horizons from the same 2,919 matched test histories. In addition to the visual readout metrics, it includes latent mean squared error (MSE) against the EMA Target Encoder embedding of the real future history. For persistence, the latent MSE uses the initial EMA embedding held fixed, while visual metrics use the initial observed image held fixed. Lower MSE is better; higher visual scores are better.
+
+| Horizon | Protocol | Dynamic occupancy IoU | Joint scene exact match | Robot-cell accuracy | Latent MSE |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | **Raw autoregressive** | 99.84% | 99.69% | 100.00% | 0.001656 |
+| 1 | Teacher-forced | 99.84% | 99.69% | 100.00% | 0.001656 |
+| 1 | Persistence | 11.42% | 1.03% | 34.87% | 0.048829 |
+| 10 | **Raw autoregressive** | 99.61% | 99.59% | 100.00% | 0.002602 |
+| 10 | Teacher-forced | 99.78% | 99.59% | 100.00% | 0.001558 |
+| 10 | Persistence | 24.69% | 2.67% | 9.28% | 0.043205 |
+| 20 | **Raw autoregressive** | 99.63% | 99.59% | 100.00% | 0.003459 |
+| 20 | Teacher-forced | 99.92% | 99.83% | 100.00% | 0.001574 |
+| 20 | Persistence | 29.35% | 2.06% | 5.69% | 0.042062 |
+
+At H1, raw autoregressive and teacher-forced prediction are identical because both start from the same real history. At H20, the raw rollout's latent MSE is higher than the teacher-forced result, indicating accumulated prediction error, but dynamic occupancy IoU and joint scene exact match remain above 99%. Persistence performs substantially worse, showing that copying the current observation is not sufficient to predict this environment. Teacher-forced and persistence are empirical reference protocols, not mathematical upper or lower bounds.
+
+The complete per-horizon results for all three protocols are available in [the evaluation CSV](assets/jepa_results.csv). The script also supports motion and action counterfactual tests.
 
 #### Why this matters for navigation
 
